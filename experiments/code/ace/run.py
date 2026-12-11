@@ -1,3 +1,4 @@
+import inspect
 from typing import Any
 
 from appworld.task import Task, load_task_ids
@@ -41,6 +42,15 @@ def run_experiment(
     )
     augmented_shuffling = runner_config.pop("augmented_shuffling", True)
     augmented_shuffling_factor = runner_config.pop("augmented_shuffling_factor", None)
+    curator_include_conversation = bool(
+        runner_config.pop("curator_include_conversation", True)
+    )
+    reflector_parallel = bool(runner_config.pop("reflector_parallel", False))
+    reflector_max_workers = runner_config.pop("reflector_max_workers", None)
+    if reflector_max_workers is not None:
+        reflector_max_workers = int(reflector_max_workers)
+    curate_filter_mode = str(runner_config.pop("curate_filter_mode", "all"))
+    curate_min_pass_steps = int(runner_config.pop("curate_min_pass_steps", 12))
 
     if runner_config:
         raise Exception(f"Unexpected keys in the runner config: {runner_config}")
@@ -88,7 +98,15 @@ def run_experiment(
                 agent_config,
                 use_bulletpoint_analyzer=use_bulletpoint_analyzer,
                 bulletpoint_analyzer_threshold=bulletpoint_analyzer_threshold,
+                curator_include_conversation=curator_include_conversation,
+                reflector_parallel=reflector_parallel,
+                curate_filter_mode=curate_filter_mode,
+                curate_min_pass_steps=curate_min_pass_steps,
             )
+            if reflector_max_workers is not None:
+                agent_config = dict(
+                    agent_config, reflector_max_workers=reflector_max_workers
+                )
             if not augmented_shuffling:
                 aug_f = 1
             elif augmented_shuffling_factor is not None:
@@ -106,10 +124,12 @@ def run_experiment(
     else:
         raise ValueError(f"Unknown run_type: {run_type}")
 
-    agent.solve_tasks(
-        task_ids=task_ids,
-        experiment_name=experiment_name,
-        num_processes=num_processes,
-        process_index=process_index,
-        batch_size=batch_size,
-    )
+    solve_kwargs: dict[str, Any] = {
+        "task_ids": task_ids,
+        "experiment_name": experiment_name,
+        "num_processes": num_processes,
+        "process_index": process_index,
+    }
+    if "batch_size" in inspect.signature(agent.solve_tasks).parameters:
+        solve_kwargs["batch_size"] = batch_size
+    agent.solve_tasks(**solve_kwargs)
