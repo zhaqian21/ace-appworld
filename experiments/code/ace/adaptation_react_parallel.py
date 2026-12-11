@@ -56,6 +56,22 @@ class BatchTaskResult:
     gt_code: str | None = None
     test_report: str | None = None
     question_context: str = ""
+    num_steps: int = 0
+    completed_task: bool = False
+    has_execution_error: bool = False
+
+
+def _messages_have_execution_error(messages: list[dict]) -> bool:
+    """Return True if any environment/user observation contains a Python/API error."""
+    error_markers = ("Traceback (most recent call last)", "Error:", "Exception:")
+    for msg in messages:
+        role = str(msg.get("role", "")).lower()
+        if role in ("assistant", "system"):
+            continue
+        content = str(msg.get("content", ""))
+        if any(marker in content for marker in error_markers):
+            return True
+    return False
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -92,15 +108,17 @@ def _start_environment_servers(
         port = _find_free_port()
         url = f"http://localhost:{port}"
 
+        import tempfile
         # Capture stderr to a log file for diagnostics
-        log_path = f"/tmp/appworld_server_{idx}_{port}.log"
+        log_path = os.path.join(tempfile.gettempdir(), f"appworld_server_{idx}_{port}.log")
         log_f = open(log_path, "w")
         log_files.append((log_f, log_path))
 
         # Use the appworld console script from the same venv as the
         # running interpreter (avoids "No module named appworld.__main__")
+        exe_name = "appworld.exe" if os.name == "nt" else "appworld"
         appworld_bin = os.path.join(
-            os.path.dirname(sys.executable), "appworld"
+            os.path.dirname(sys.executable), exe_name
         )
         proc = subprocess.Popen(
             [
@@ -184,6 +202,7 @@ def _run_task_in_thread(
     use_gt_code: bool,
     appworld_kwargs: dict,
     experiment_name: str = DEFAULT_EXPERIMENT_NAME,
+    shared_retriever: Any = None,
 ) -> BatchTaskResult:
     """
     Worker function executed in a thread.
@@ -192,8 +211,13 @@ def _run_task_in_thread(
     server (URL is baked into ``appworld_kwargs``), and returns the
     BatchTaskResult.
     """
-    agent = SimplifiedReActStarAgent(**agent_init_kwargs)
+    worker_kwargs = dict(agent_init_kwargs)
+    if shared_retriever is not None:
+        worker_kwargs["retrieval_mode"] = "none"
+    agent = SimplifiedReActStarAgent(**worker_kwargs)
     agent.playbook = frozen_playbook
+    if shared_retriever is not None:
+        agent.retriever = shared_retriever
 
     # Initialize the logger so complete_task() doesn't hit None counters.
     # We set num_tasks=1 since each worker handles exactly one task.
@@ -311,11 +335,16 @@ def _worker_run_with_gt(agent, task_id, appworld_kwargs, result):
                     result.test_report = None
                 result.should_curate = True
 
-            # Capture conversation for later curation
+            # Capture conversation and execution metadata for later curation
+            result.num_steps = agent.step_number
+            result.completed_task = bool(world.task_completed())
             try:
                 result.trimmed_messages = copy.deepcopy(agent.trimmed_messages)
             except Exception:
                 result.trimmed_messages = copy.deepcopy(agent.messages)
+            result.has_execution_error = _messages_have_execution_error(
+                result.trimmed_messages
+            )
 
         if result.task_success:
             break
@@ -388,11 +417,16 @@ def _worker_run_wo_gt(agent, task_id, appworld_kwargs, result):
                 result.test_report = None
             result.should_curate = True
 
-        # Capture conversation for later curation
+        # Capture conversation and execution metadata for later curation
+        result.num_steps = agent.step_number
+        result.completed_task = bool(world.task_completed())
         try:
             result.trimmed_messages = copy.deepcopy(agent.trimmed_messages)
         except Exception:
             result.trimmed_messages = copy.deepcopy(agent.messages)
+        result.has_execution_error = _messages_have_execution_error(
+            result.trimmed_messages
+        )
 
     agent.logger.complete_task()
 
@@ -440,6 +474,11 @@ class ParallelReActStarAgent(SimplifiedReActStarAgent):
         curator_max_workers: int | None = None,
         use_bulletpoint_analyzer: bool = False,
         bulletpoint_analyzer_threshold: float = 0.90,
+        curator_include_conversation: bool = True,
+        reflector_parallel: bool = False,
+        reflector_max_workers: int | None = None,
+        curate_filter_mode: str = "all",
+        curate_min_pass_steps: int = 12,
         **kwargs: Any,
     ):
         # Store the raw init kwargs so we can recreate agents in worker threads
@@ -460,6 +499,27 @@ class ParallelReActStarAgent(SimplifiedReActStarAgent):
             kwargs.pop(
                 "bulletpoint_analyzer_threshold", bulletpoint_analyzer_threshold
             )
+        )
+        self.curator_include_conversation = bool(
+            kwargs.pop("curator_include_conversation", curator_include_conversation)
+        )
+        self.reflector_parallel = bool(
+            kwargs.pop("reflector_parallel", reflector_parallel)
+        )
+        ref_max_workers = kwargs.pop("reflector_max_workers", reflector_max_workers)
+        self.reflector_max_workers = (
+            int(ref_max_workers) if ref_max_workers is not None else None
+        )
+        self.curate_filter_mode = str(
+            kwargs.pop("curate_filter_mode", curate_filter_mode)
+        )
+        if self.curate_filter_mode not in ("all", "errors_or_long", "fail_or_long"):
+            raise ValueError(
+                f"Unsupported curate_filter_mode: {self.curate_filter_mode}. "
+                "Expected one of: 'all', 'errors_or_long', 'fail_or_long'."
+            )
+        self.curate_min_pass_steps = int(
+            kwargs.pop("curate_min_pass_steps", curate_min_pass_steps)
         )
         self._init_kwargs = dict(kwargs)
         super().__init__(**kwargs)
@@ -590,6 +650,7 @@ class ParallelReActStarAgent(SimplifiedReActStarAgent):
                             use_gt_code=self.use_gt_code,
                             appworld_kwargs=worker_config,
                             experiment_name=experiment_name,
+                            shared_retriever=getattr(self, "retriever", None),
                         )
                         future_to_task[future] = task_id
 
@@ -659,17 +720,48 @@ class ParallelReActStarAgent(SimplifiedReActStarAgent):
                 print(f"  ERROR writing playbook: {e}")
                 traceback.print_exc()
 
+    def _should_keep_for_curation(self, r: BatchTaskResult) -> bool:
+        """Apply optional trajectory filtering while defaulting to keeping all tasks."""
+        if self.curate_filter_mode == "all":
+            return True
+        if self.curate_filter_mode == "fail_or_long":
+            return (not r.task_success) or (r.num_steps >= self.curate_min_pass_steps)
+        if self.curate_filter_mode == "errors_or_long":
+            return (
+                (not r.completed_task)
+                or r.has_execution_error
+                or (r.num_steps >= self.curate_min_pass_steps)
+            )
+        return True
+
     def _batch_curator_call(
         self, batch_results: list[BatchTaskResult], *, generator_batch_size: int
     ) -> None:
         """Phase 2: chunk by curator_batch_size; serial or parallel curator (ace_batch parity)."""
-        results_to_curate = [
+        eligible_results = [
             r for r in batch_results
             if r.should_curate and r.trimmed_messages
         ]
-        if not results_to_curate:
+        if not eligible_results:
             print("\nNo tasks with curation context to process")
             return
+
+        if self.curate_filter_mode != "all":
+            results_to_curate = [
+                r for r in eligible_results if self._should_keep_for_curation(r)
+            ]
+            skipped = len(eligible_results) - len(results_to_curate)
+            print(
+                f"  [Curator Filter] mode={self.curate_filter_mode} "
+                f"(min_pass_steps={self.curate_min_pass_steps}) | "
+                f"kept {len(results_to_curate)}/{len(eligible_results)} tasks "
+                f"(skipped {skipped} clean short passes)"
+            )
+            if not results_to_curate:
+                print("  [Curator Filter] 0 tasks kept; skipping Curator for this batch")
+                return
+        else:
+            results_to_curate = eligible_results
 
         augmented_factor = self.augmented_shuffling_factor
         if augmented_factor > 1:
@@ -839,58 +931,106 @@ class ParallelReActStarAgent(SimplifiedReActStarAgent):
             combined_question_contexts.append(
                 f"{sample_label} {result.question_context or '(no context)'}"
             )
-
-            conversation_history = "\n".join(
-                f"{msg.get('role', 'unknown').upper()}: {msg.get('content', '')}"
-                for msg in result.trimmed_messages
-            )
-            combined_conversations.append(
-                f"{sample_label}\n{conversation_history}"
-            )
-
-            if guidebook_override is None:
-                reasoning_text = None
-                if self.use_reflector:
-                    reasoning_text = self._generate_reflection_for_task(
-                        result,
-                        playbook_override=pb,
-                        parallel_chunk_idx=chunk_idx,
-                        parallel_num_chunks=num_chunks,
-                    )
-                combined_guidebooks.append(
-                    f"{sample_label} {reasoning_text or 'N/A'}"
+            if self.curator_include_conversation:
+                conversation_history = "\n".join(
+                    f"{msg.get('role', 'unknown').upper()}: {msg.get('content', '')}"
+                    for msg in result.trimmed_messages
+                )
+                combined_conversations.append(
+                    f"{sample_label}\n{conversation_history}"
                 )
 
+        if guidebook_override is None:
+            if (
+                self.use_reflector
+                and self.reflector_parallel
+                and len(chunk_results) > 1
+            ):
+                ref_workers = min(
+                    len(chunk_results),
+                    self.reflector_max_workers or 16,
+                )
+                reflections: list[str | None] = [None] * len(chunk_results)
+                with ThreadPoolExecutor(max_workers=ref_workers) as ref_executor:
+                    fut_to_idx = {
+                        ref_executor.submit(
+                            self._generate_reflection_for_task,
+                            result,
+                            playbook_override=pb,
+                            parallel_chunk_idx=chunk_idx,
+                            parallel_num_chunks=num_chunks,
+                        ): idx
+                        for idx, result in enumerate(chunk_results)
+                    }
+                    for fut in as_completed(fut_to_idx):
+                        idx = fut_to_idx[fut]
+                        reflections[idx] = fut.result()
+                for i, reasoning_text in enumerate(reflections):
+                    combined_guidebooks.append(
+                        f"[Sample {i + 1}] {reasoning_text or 'N/A'}"
+                    )
+            else:
+                for i, result in enumerate(chunk_results):
+                    sample_label = f"[Sample {i + 1}]"
+                    reasoning_text = None
+                    if self.use_reflector:
+                        reasoning_text = self._generate_reflection_for_task(
+                            result,
+                            playbook_override=pb,
+                            parallel_chunk_idx=chunk_idx,
+                            parallel_num_chunks=num_chunks,
+                        )
+                    combined_guidebooks.append(
+                        f"{sample_label} {reasoning_text or 'N/A'}"
+                    )
+
         combined_question_context = "\n\n---\n\n".join(combined_question_contexts)
-        combined_conversation = "\n\n---\n\n".join(combined_conversations)
+        combined_conversation = (
+            "\n\n---\n\n".join(combined_conversations)
+            if self.curator_include_conversation
+            else ""
+        )
         if guidebook_override is not None:
             combined_guidebook = guidebook_override
         else:
             combined_guidebook = "\n\n---\n\n".join(combined_guidebooks)
 
         # Build curator prompt with combined multi-sample content
+        if self.curator_include_conversation:
+            final_code_placeholder = "See full conversation history below"
+            gt_placeholder = "(Multiple tasks - see conversation history)"
+        else:
+            final_code_placeholder = "Summarized in Current Reflections below"
+            gt_placeholder = "(Multiple tasks - see distilled reflections below)"
+
         content = self.curator_prompt.format(
-            initial_generated_code="See full conversation history below",
-            final_generated_code="See full conversation history below",
+            initial_generated_code=final_code_placeholder,
+            final_generated_code=final_code_placeholder,
             guidebook=combined_guidebook,
             current_playbook=pb,
             question_context=combined_question_context,
-            gt="(Multiple tasks - see conversation history)",
+            gt=gt_placeholder,
         )
-        content += "\n\n=== FULL CONVERSATION HISTORY (multiple tasks) ===\n"
-        content += combined_conversation
+        if self.curator_include_conversation:
+            content += "\n\n=== FULL CONVERSATION HISTORY (multiple tasks) ===\n"
+            content += combined_conversation
 
         # [DIAG] Log Curator input size per chunk (ace-batch style)
         try:
             cb_tokens = count_tokens(combined_guidebook)
             cq_tokens = count_tokens(combined_question_context)
-            cc_tokens = count_tokens(combined_conversation)
+            cc_tokens = (
+                count_tokens(combined_conversation)
+                if self.curator_include_conversation
+                else 0
+            )
             pb_tokens = count_tokens(pb)
             total_tokens = cb_tokens + cq_tokens + cc_tokens + pb_tokens
+            conv_note = "" if self.curator_include_conversation else " (omitted)"
             print(
                 f"  [DIAG] curator_chunk_size={len(chunk_results)} | "
                 f"guidebook={cb_tokens} tok | context={cq_tokens} tok | "
-                f"conversation={cc_tokens} tok | playbook={pb_tokens} tok | "
+                f"conversation={cc_tokens} tok{conv_note} | playbook={pb_tokens} tok | "
                 f"total~{total_tokens} tok"
             )
         except Exception:
